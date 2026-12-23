@@ -24,9 +24,10 @@
  * WebSocket endpoint served by the FastAPI backend.
  *
  * Local dev:  'ws://localhost:8000/ws'
- * Modal:      'wss://<your-app>--serve.modal.run/ws'
+ * Hosted:     open the page as .../static/index.html#token=<APP_TOKEN>
  */
-const WS_URL = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws';
+const WS_URL = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws'
+  + '?token=' + encodeURIComponent(new URLSearchParams(location.hash.slice(1)).get('token') || '');
 
 // ---------------------------------------------------------------------------
 // AudioWorklet processor (runs in a dedicated audio thread)
@@ -134,11 +135,12 @@ async function startListening() {
     // Open a WebSocket connection to receive translation results
     ws = new WebSocket(WS_URL);
     ws.binaryType = 'arraybuffer';
+    setStatus('Connecting… wait before speaking');
 
     ws.onopen  = () => setStatus('Listening…', 'active');
     ws.onerror = () => setStatus('WebSocket error — is the server running?', 'error');
     ws.onclose = () => {
-      if (listening) setStatus('Connection lost', 'error');
+      if (listening) setStatus('Connection lost or token rejected', 'error');
     };
     ws.onmessage = ({ data }) => {
       const msg = JSON.parse(data);

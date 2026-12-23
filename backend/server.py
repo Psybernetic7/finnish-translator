@@ -18,6 +18,7 @@ Usage:
 
 import asyncio
 import os
+import secrets
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
@@ -78,7 +79,7 @@ async def lifespan(app: FastAPI):
     print("Loading MarianMT fi->en model...")
     mt_model_name = "Helsinki-NLP/opus-mt-fi-en"
     tokenizer = MarianTokenizer.from_pretrained(mt_model_name)
-    mt_model = MarianMTModel.from_pretrained(mt_model_name).to(device)
+    mt_model = MarianMTModel.from_pretrained(mt_model_name, use_safetensors=True).to(device)
 
     print(f"All models ready (device={device}).")
     yield
@@ -201,6 +202,13 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
     Processing is offloaded to a thread pool so the WebSocket can keep
     receiving audio during inference.
     """
+    # When APP_TOKEN is set (hosted deployments), require it as ?token=...
+    expected = os.environ.get("APP_TOKEN")
+    if expected and not secrets.compare_digest(
+        ws.query_params.get("token", "").encode(), expected.encode()
+    ):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     print("WebSocket connected")
     loop = asyncio.get_running_loop()

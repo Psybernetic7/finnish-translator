@@ -40,7 +40,7 @@ Browser UI <──────────JSON───────────�
 finnish-translator/
 ├── backend/
 │   ├── server.py            # FastAPI WebSocket server with ASR + translation
-│   ├── modal_app.py         # Optional Modal GPU deployment config
+│   ├── modal_app.py         # Modal GPU deployment
 │   └── requirements.txt     # Python dependencies
 ├── frontend/
 │   ├── index.html           # Main UI
@@ -58,39 +58,59 @@ finnish-translator/
 
 ## Setup
 
-### 1. Install dependencies
+Run these from the project root. A virtual environment is required on Arch-based systems, and [uv](https://docs.astral.sh/uv/) handles both it and Python 3.12.
+
+### 1. Install dependencies (first time only)
 
 ```bash
-cd backend
-pip install -r requirements.txt
+uv venv --python 3.12 .venv
+source .venv/bin/activate
+
+# No NVIDIA GPU? Install CPU-only PyTorch first to skip the large CUDA download.
+# Skip this line if you have an NVIDIA GPU.
+uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+uv pip install -r backend/requirements.txt
 ```
 
-### 2. Start the backend
+### 2. Start the server (every time)
 
 ```bash
+source .venv/bin/activate
+cd backend
 uvicorn server:app
 ```
 
-On first launch, models will be downloaded automatically. Wait for the log message:
+The first launch downloads the models. Wait for this log message:
 
 ```
 All models ready (device=cpu).
 ```
 
-> **Note:** If you have an NVIDIA GPU with CUDA, the server auto-detects it and uses GPU acceleration with float16 precision. On CPU, it uses int8 quantization.
+With an NVIDIA GPU it says `device=cuda`. The `HF_TOKEN` warning is harmless.
 
-### 3. Open the frontend
+### 3. Use it
+
+Open **http://localhost:8000/static/index.html**, click the microphone button and speak Finnish. The backend serves the frontend, so no second server is needed. Press `Ctrl+C` in the terminal to stop.
+
+## Deploy to Modal (GPU, use from your phone)
+
+Modal requires a payment method for GPU use. Set a spend limit at https://modal.com/settings/usage.
+
+First time, from the project root:
 
 ```bash
-cd frontend
-python -m http.server 5500
+source .venv/bin/activate
+uv pip install modal
+modal setup                      # log in through the browser
+python -c "import secrets; print(secrets.token_urlsafe(24))"   # your token, save it
+modal secret create translator-token APP_TOKEN=<your-token>
+modal deploy backend/modal_app.py
 ```
 
-Navigate to `http://localhost:5500` in your browser.
+Open `https://<url-printed-by-deploy>/static/index.html#token=<your-token>`. Keep that link private.
 
-### 4. Use it
-
-Click the microphone button and start speaking Finnish. The transcription and translation appear in real time in the two panels.
+After changing the code, run `modal deploy backend/modal_app.py` again. To take it offline: `modal app stop finnish-translator`.
 
 ## Configuration
 
