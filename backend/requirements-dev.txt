@@ -1,0 +1,4 @@
+# Extra packages for running the tests (pytest)
+-r requirements.txt
+pytest
+httpx                      # Needed by FastAPI TestClient

@@ -11,3 +11,6 @@ __pycache__/
 *.m4a
 *.mp3
 *.wav
+
+# Public speech sample used by the tests
+!backend/tests/data/jfk.wav

@@ -38,22 +38,23 @@ IDLE_KEEP_SECONDS = 0.5         # Audio kept while nobody speaks, so word onsets
 VAD_INTERVAL_SECONDS = 0.3      # How often to look for speech in the buffer
 
 # ---------------------------------------------------------------------------
-# Model globals (loaded during startup via lifespan)
+# Models (loaded during startup via lifespan)
 # ---------------------------------------------------------------------------
-whisper_model = None
-tokenizer = None
-mt_model = None
-mt_device = None
+transcribe = None   # Finnish audio -> Finnish text ("" when nothing was said)
+translate = None    # Finnish text -> English text
 
 # Thread pool for running synchronous model inference without blocking the event loop
 executor = ThreadPoolExecutor(max_workers=2)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Load ML models on startup, auto-detecting GPU if available."""
-    global whisper_model, tokenizer, mt_model, mt_device
+def load_models():
+    """
+    Load the real models, auto-detecting GPU if available.
 
+    Returns:
+        (transcribe, translate) functions. Tests replace this function to
+        start the server with stand-ins instead.
+    """
     import torch
     from faster_whisper import WhisperModel
     from transformers import MarianMTModel, MarianTokenizer
@@ -61,7 +62,6 @@ async def lifespan(app: FastAPI):
     # Auto-detect device: use GPU if available, otherwise CPU
     use_cuda = torch.cuda.is_available()
     device = "cuda" if use_cuda else "cpu"
-    mt_device = device
 
     # Try compute types in order of preference; some older GPUs don't support float16
     compute_types = ["float16", "int8_float16", "int8"] if use_cuda else ["int8"]
@@ -81,7 +81,36 @@ async def lifespan(app: FastAPI):
     tokenizer = MarianTokenizer.from_pretrained(mt_model_name)
     mt_model = MarianMTModel.from_pretrained(mt_model_name, use_safetensors=True).to(device)
 
+    def transcribe(audio: np.ndarray) -> str:
+        segments, _ = whisper_model.transcribe(
+            audio,
+            language="fi",
+            beam_size=5 if use_cuda else 1,     # Greedy on CPU for speed
+            vad_filter=True,                    # Filter out non-speech segments
+            condition_on_previous_text=False,   # Stops repetition loops
+        )
+        # Drop a segment only when it looks like both non-speech and a poor guess
+        return " ".join(
+            seg.text.strip() for seg in segments
+            if not (seg.no_speech_prob > 0.6 and seg.avg_logprob < -1.0)
+        ).strip()
+
+    def translate(text: str) -> str:
+        inputs = tokenizer(text, return_tensors="pt", padding=True, truncation=True)
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+        translated = mt_model.generate(**inputs, max_new_tokens=512)
+        return tokenizer.decode(translated[0], skip_special_tokens=True)
+
     print(f"All models ready (device={device}).")
+    return transcribe, translate
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Load ML models on startup."""
+    global transcribe, translate
+
+    transcribe, translate = load_models()
     yield
     print("Shutting down.")
 
@@ -136,28 +165,10 @@ def _sync_process(audio: np.ndarray) -> tuple[str | None, str | None]:
     Returns:
         (finnish_text, english_translation) or (None, None) if no speech found.
     """
-    # Step 1: Speech recognition — transcribe Finnish audio to text
-    segments, _ = whisper_model.transcribe(
-        audio,
-        language="fi",
-        beam_size=5 if mt_device == "cuda" else 1,  # Greedy on CPU for speed
-        vad_filter=True,                            # Filter out non-speech segments
-        condition_on_previous_text=False,           # Stops repetition loops
-    )
-    # Drop a segment only when it looks like both non-speech and a poor guess
-    text = " ".join(
-        seg.text.strip() for seg in segments
-        if not (seg.no_speech_prob > 0.6 and seg.avg_logprob < -1.0)
-    ).strip()
+    text = transcribe(audio)
     if not text:
         return None, None
-
-    # Step 2: Machine translation — Finnish to English (on same device as model)
-    inputs = tokenizer(text, return_tensors="pt", padding=True, truncation=True)
-    inputs = {k: v.to(mt_device) for k, v in inputs.items()}
-    translated = mt_model.generate(**inputs, max_new_tokens=512)
-    translation = tokenizer.decode(translated[0], skip_special_tokens=True)
-    return text, translation
+    return text, translate(text)
 
 
 def _find_speech(audio: np.ndarray) -> list[dict]:
@@ -239,7 +250,8 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
     async def flush_remaining():
         """Wait for in-flight tasks, then process whatever audio is left in the buffer."""
         await wait_for_tasks()
-        if len(audio_buffer) >= SAMPLE_RATE * 0.3:  # At least 0.3s
+        # At least 0.3s, and never silence or noise
+        if len(audio_buffer) >= SAMPLE_RATE * 0.3 and _find_speech(audio_buffer):
             finnish, english = await loop.run_in_executor(
                 executor, _sync_process, audio_buffer
             )

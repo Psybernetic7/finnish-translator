@@ -41,11 +41,14 @@ finnish-translator/
 ├── backend/
 │   ├── server.py            # FastAPI WebSocket server with ASR + translation
 │   ├── modal_app.py         # Modal GPU deployment
-│   └── requirements.txt     # Python dependencies
+│   ├── requirements.txt     # Python dependencies
+│   ├── requirements-dev.txt # Extra dependencies for tests
+│   └── tests/               # WebSocket tests
 ├── frontend/
 │   ├── index.html           # Main UI
 │   ├── app.js               # Audio capture, WebSocket client, UI logic
 │   └── style.css            # Dark theme styling
+├── pytest.ini               # Test settings
 └── README.MD
 ```
 
@@ -92,6 +95,16 @@ With an NVIDIA GPU it says `device=cuda`. The `HF_TOKEN` warning is harmless.
 ### 3. Use it
 
 Open **http://localhost:8000/static/index.html**, click the microphone button and speak Finnish. The backend serves the frontend, so no second server is needed. Press `Ctrl+C` in the terminal to stop.
+
+## Tests
+
+The tests send audio over the WebSocket and check the messages that come back. Voice detection is real; transcription and translation are stand-ins, so no GPU or model download is needed. From the project root:
+
+```bash
+source .venv/bin/activate
+uv pip install -r backend/requirements-dev.txt   # first time only
+pytest
+```
 
 ## Deploy to Modal (GPU, use from your phone)
 
