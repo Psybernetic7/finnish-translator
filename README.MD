@@ -13,7 +13,7 @@ Real-time speech translation that captures Finnish audio from your microphone, t
 ```
 Microphone (16 kHz PCM) ──WebSocket──> FastAPI Server
                                          ├─ faster-whisper (Finnish ASR)
-                                         └─ MarianMT (fi → en translation)
+                                         └─ Gemma 4 E4B (fi → en translation)
                                               │
 Browser UI <──────────JSON──────────────────────┘
   ├─ Finnish transcript
@@ -24,7 +24,7 @@ Browser UI <──────────JSON───────────�
 2. Raw PCM float32 chunks are streamed to the backend over a WebSocket every 100 ms.
 3. The server buffers audio and processes it when it detects a pause after speech (Silero voice detection) or the buffer reaches 15 seconds.
 4. Speech recognition (faster-whisper) transcribes the Finnish audio to text.
-5. Machine translation (MarianMT) converts the Finnish text to English.
+5. Machine translation (Gemma 4 E4B on llama.cpp) converts the Finnish text to English.
 6. Results are pushed back as JSON: `{"finnish": "...", "english": "..."}`.
 
 ## Models
@@ -32,7 +32,7 @@ Browser UI <──────────JSON───────────�
 | Task | Model | Source |
 |------|-------|--------|
 | Speech Recognition | faster-whisper `large-v3-turbo` | [OpenAI Whisper](https://github.com/openai/whisper) |
-| Translation | MarianMT `opus-mt-fi-en` | [Helsinki-NLP](https://huggingface.co/Helsinki-NLP/opus-mt-fi-en) |
+| Translation | Gemma 4 E4B, 4-bit [GGUF](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) (Apache 2.0) | [Google](https://huggingface.co/google/gemma-4-E4B-it) |
 
 ## Project Structure
 
@@ -55,9 +55,10 @@ finnish-translator/
 ## Prerequisites
 
 - **Python 3.11+**
-- **~2 GB disk space** for model downloads (Whisper ~1.6 GB, MarianMT ~300 MB)
+- **~7 GB disk space** for model downloads (Whisper ~1.6 GB, Gemma ~5 GB)
+- A C++ compiler and CMake, to build `llama-cpp-python` during install
 - A modern browser with microphone access (Chrome, Firefox, Edge)
-- Optional: NVIDIA GPU with CUDA for faster inference
+- Optional: NVIDIA GPU for faster inference. It needs CUDA 12 libraries on `LD_LIBRARY_PATH` and a CUDA build of `llama-cpp-python`; `backend/modal_app.py` shows the packages and paths
 
 ## Setup
 
@@ -68,10 +69,6 @@ Run these from the project root. A virtual environment is required on Arch-based
 ```bash
 uv venv --python 3.12 .venv
 source .venv/bin/activate
-
-# No NVIDIA GPU? Install CPU-only PyTorch first to skip the large CUDA download.
-# Skip this line if you have an NVIDIA GPU.
-uv pip install torch --index-url https://download.pytorch.org/whl/cpu
 
 uv pip install -r backend/requirements.txt
 ```
@@ -90,7 +87,7 @@ The first launch downloads the models. Wait for this log message:
 All models ready (device=cpu).
 ```
 
-With an NVIDIA GPU it says `device=cuda`. The `HF_TOKEN` warning is harmless.
+With an NVIDIA GPU it says `device=cuda`. On a CPU, expect a few seconds per utterance for translation alone. The `HF_TOKEN` warning is harmless.
 
 ### 3. Use it
 

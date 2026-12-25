@@ -9,7 +9,6 @@ REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Point HuggingFace cache to the persistent volume so models survive instance restarts
 export HF_HOME=/workspace/hf_cache
-export TRANSFORMERS_CACHE=/workspace/hf_cache
 mkdir -p "$HF_HOME"
 
 echo "==> Installing Python dependencies..."
