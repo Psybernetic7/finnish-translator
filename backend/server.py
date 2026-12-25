@@ -9,7 +9,8 @@ Architecture:
     Browser (PCM float32 @ 16 kHz)  --WebSocket-->  server
     server: accumulate audio buffer
             -> on a speech pause or max duration (cut at a short pause), run ASR + translation in thread pool
-            -> send {finnish, english} JSON back to client
+            -> send {finnish, english, final} JSON back to client
+            -> meanwhile, while someone speaks, send provisional text for the utterance so far
 
 Usage:
     Local:  uvicorn server:app
@@ -38,6 +39,7 @@ MAX_BUFFER_SECONDS = 15         # Longest utterance; longer speech is cut
 SHORT_PAUSE_MS = 200            # Shortest silence that long speech may be cut in
 IDLE_KEEP_SECONDS = 0.5         # Audio kept while nobody speaks, so word onsets survive
 VAD_INTERVAL_SECONDS = 0.3      # How often to look for speech in the buffer
+PROVISIONAL_INTERVAL_SECONDS = 1.0  # New audio needed before the next provisional text
 
 # ---------------------------------------------------------------------------
 # Translation model (modal_app.py downloads the same file into its image)
@@ -54,6 +56,8 @@ MT_PROMPT = (
 # ---------------------------------------------------------------------------
 transcribe = None   # Finnish audio -> Finnish text ("" when nothing was said)
 translate = None    # Finnish text -> English text
+
+running_jobs = 0    # Inference jobs of all connections; provisional work waits for zero
 
 # Thread pool for running synchronous model inference without blocking the event loop
 executor = ThreadPoolExecutor(max_workers=2)
@@ -151,7 +155,9 @@ app = FastAPI(
         "3. The server buffers audio and automatically triggers processing when it "
         "detects a speech pause or the buffer reaches 15 seconds (long speech is "
         "cut at a short pause).\n"
-        "4. Results are pushed back as JSON: `{\"finnish\": \"...\", \"english\": \"...\"}`.\n\n"
+        "4. Results are pushed back as JSON: "
+        "`{\"finnish\": \"...\", \"english\": \"...\", \"final\": true}`. While someone "
+        "is still speaking, messages with `\"final\": false` carry provisional text.\n\n"
         "## Models\n\n"
         "| Task | Model | Source |\n"
         "|------|-------|--------|\n"
@@ -191,7 +197,19 @@ def _find_cut(audio: np.ndarray) -> int:
     return len(audio)
 
 
-def _sync_process(audio: np.ndarray) -> tuple[str | None, str | None]:
+def _still_talking(audio: np.ndarray) -> bool:
+    """Whether the audio ends in speech, not in the start of a pause."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    spans = get_speech_timestamps(
+        audio, VadOptions(min_silence_duration_ms=SHORT_PAUSE_MS, speech_pad_ms=0)
+    )
+    return bool(spans) and spans[-1]["end"] == len(audio)
+
+
+def _sync_process(
+    audio: np.ndarray, stale: threading.Event | None = None
+) -> tuple[str | None, str | None]:
     """
     Run the full ASR + translation pipeline synchronously.
 
@@ -199,14 +217,16 @@ def _sync_process(audio: np.ndarray) -> tuple[str | None, str | None]:
 
     Args:
         audio: NumPy float32 array of raw PCM samples at 16 kHz.
+        stale: set when the result is no longer wanted; translation is then skipped.
 
     Returns:
-        (finnish_text, english_translation) or (None, None) if no speech found.
+        (finnish_text, english_translation), or (None, None) if no speech was
+        found or the result went stale.
     """
     if not _find_speech(audio):  # Silence and noise never reach the transcription model
         return None, None
     text = transcribe(audio)
-    if not text:
+    if not text or (stale and stale.is_set()):
         return None, None
     return text, translate(text)
 
@@ -238,7 +258,7 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
 
     Protocol:
         Client sends: raw PCM float32 binary frames (16 kHz, mono).
-        Server sends: JSON messages {"finnish": "...", "english": "..."}.
+        Server sends: JSON messages {"finnish": "...", "english": "...", "final": bool}.
 
     Audio is buffered and processed when either:
         - The voice detector hears a pause after speech, or
@@ -246,6 +266,11 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
           short pause, and the rest starts the next utterance.
     Processing is offloaded to a thread pool so the WebSocket can keep
     receiving audio during inference.
+
+    While an utterance is open, the audio so far is also processed now and then
+    and sent with "final": false. Each such message supersedes the previous one,
+    and the utterance's final message replaces it (with empty text if the
+    utterance turned out to hold nothing). A connection runs one job at a time.
     """
     # When APP_TOKEN is set (hosted deployments), require it as ?token=...
     expected = os.environ.get("APP_TOKEN")
@@ -265,26 +290,63 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
     max_samples = int(MAX_BUFFER_SECONDS * SAMPLE_RATE)
     active_tasks: set[asyncio.Task] = set()
     ws_open = True
+    provisional_interval = int(PROVISIONAL_INTERVAL_SECONDS * SAMPLE_RATE)
+    since_job = 0  # Samples received since the last inference job started
+    provisional_shown = False  # The client holds provisional text not yet replaced
+    final_task: asyncio.Task | None = None
+    abandon_provisional = threading.Event()  # Belongs to the latest provisional job
+
+    async def run_job(audio: np.ndarray, stale: threading.Event | None = None):
+        """Run ASR + translation in a background thread."""
+        global running_jobs
+        running_jobs += 1
+        try:
+            return await loop.run_in_executor(executor, _sync_process, audio, stale)
+        finally:
+            running_jobs -= 1
+
+    async def send_text(finnish: str, english: str, final: bool):
+        nonlocal provisional_shown
+        if ws_open:
+            provisional_shown = not final
+            await ws.send_json({"finnish": finnish, "english": english, "final": final})
+        else:
+            print("WebSocket already closed — result dropped")
+
+    async def clear_provisional():
+        """The utterance ended without text: take its provisional text off the screen."""
+        if provisional_shown:
+            await send_text("", "", final=True)
+
+    async def send_provisional(audio: np.ndarray, stale: threading.Event):
+        """Send text for an utterance that is still open, unless it ends meanwhile."""
+        try:
+            finnish, english = await run_job(audio, stale)
+            if finnish and english and not stale.is_set():
+                await send_text(finnish, english, final=False)
+        except Exception as e:
+            print(f"Provisional processing error: {e}")
 
     async def send_result(audio: np.ndarray):
         """Run ASR + translation in a background thread, then send the result."""
         print(f"Processing {len(audio)/SAMPLE_RATE:.1f}s of audio...")
-        finnish, english = await loop.run_in_executor(executor, _sync_process, audio)
+        finnish, english = await run_job(audio)
         if finnish and english:
             print(f"Result: {finnish!r} -> {english!r}")
-            if ws_open:
-                await ws.send_json({"finnish": finnish, "english": english})
-            else:
-                print("WebSocket already closed — result dropped")
+            await send_text(finnish, english, final=True)
         else:
             print("No speech detected in segment")
+            await clear_provisional()
 
-    async def process_and_send(audio: np.ndarray):
+    async def process_and_send(audio: np.ndarray, earlier: list[asyncio.Task]):
         """send_result for a background task: log an error and keep listening."""
+        if earlier:  # A provisional job still running: one job at a time
+            await asyncio.wait(earlier)
         try:
             await send_result(audio)
         except Exception as e:
             print(f"Processing error: {e}")
+            await clear_provisional()
 
     async def wait_for_tasks():
         """Wait for all in-flight processing tasks to complete."""
@@ -294,6 +356,7 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
 
     async def flush_remaining():
         """Wait for in-flight tasks, then process whatever audio is left in the buffer."""
+        abandon_provisional.set()
         await wait_for_tasks()
         pending = audio_buffer
         while len(pending) > max_samples:  # Speech that piled up while the models were busy
@@ -329,6 +392,7 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
                 active_tasks.difference_update({t for t in active_tasks if t.done()})
 
                 unchecked += len(chunk)
+                since_job += len(chunk)
                 if unchecked < vad_interval:
                     continue
                 unchecked = 0
@@ -337,18 +401,40 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
                 if not speech:
                     # Silence or noise: never send it to Whisper
                     audio_buffer = audio_buffer[-idle_samples:]
+                    abandon_provisional.set()
+                    if not active_tasks:
+                        await clear_provisional()
                     continue
 
                 # The detector ends a span early only after a real pause
                 paused = speech[-1]["end"] < len(audio_buffer)
-                if not active_tasks and (paused or len(audio_buffer) >= max_samples):
+                due = paused or len(audio_buffer) >= max_samples
+                if due:
+                    abandon_provisional.set()  # Final text comes next: don't translate
+                    if final_task and not final_task.done():
+                        continue
+                    # Cut now even if a provisional job is running, or the pause may be lost
                     if paused and len(audio_buffer) <= max_samples:
                         cut = len(audio_buffer)
                     else:
                         cut = _find_cut(audio_buffer[:max_samples])
-                    task = asyncio.create_task(process_and_send(audio_buffer[:cut]))
-                    active_tasks.add(task)
+                    final_task = asyncio.create_task(
+                        process_and_send(audio_buffer[:cut], list(active_tasks))
+                    )
+                    active_tasks.add(final_task)
                     audio_buffer = audio_buffer[cut:]  # Starts the next utterance
+                    since_job = 0
+                elif (
+                    not active_tasks
+                    and not running_jobs
+                    and since_job >= provisional_interval
+                    and _still_talking(audio_buffer)
+                ):
+                    abandon_provisional = threading.Event()
+                    active_tasks.add(
+                        asyncio.create_task(send_provisional(audio_buffer, abandon_provisional))
+                    )
+                    since_job = 0
 
     except WebSocketDisconnect:
         print("WebSocket disconnected by client")
@@ -356,5 +442,6 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
         print(f"WebSocket error: {type(e).__name__}: {e}")
     finally:
         ws_open = False
+        abandon_provisional.set()
         # Ensure any in-flight tasks finish (results won't be sent but won't crash)
         await wait_for_tasks()

@@ -13,7 +13,9 @@
  *                        -> destination
  *
  * Each 100 ms chunk (1 600 float32 samples) is sent as a binary WebSocket
- * frame. The server responds with JSON: { finnish: string, english: string }.
+ * frame. The server responds with JSON:
+ * { finnish: string, english: string, final: boolean }.
+ * Provisional text (final: false) is replaced by the next message.
  */
 
 // ---------------------------------------------------------------------------
@@ -140,6 +142,8 @@ async function startListening() {
     ws.onopen  = () => setStatus('Listening…', 'active');
     ws.onerror = () => setStatus('WebSocket error — is the server running?', 'error');
     ws.onclose = () => {
+      removeProvisional(finnishEl);
+      removeProvisional(englishEl);
       if (listening) setStatus('Connection lost or token rejected', 'error');
     };
     ws.onmessage = ({ data }) => {
@@ -151,8 +155,8 @@ async function startListening() {
         ws = null;
         return;
       }
-      appendText(finnishEl, msg.finnish);
-      appendText(englishEl, msg.english);
+      showText(finnishEl, msg.finnish, msg.final);
+      showText(englishEl, msg.english, msg.final);
     };
 
     listening = true;
@@ -215,16 +219,26 @@ function setStatus(text, type = '') {
   statusEl.className   = 'status ' + type;
 }
 
+/** Remove the text in a panel that was still waiting to be replaced. */
+function removeProvisional(el) {
+  el.querySelector('.provisional')?.remove();
+}
+
 /**
- * Append a new chunk of text to a transcript panel and auto-scroll.
+ * Show text at the end of a transcript panel and auto-scroll. It takes the
+ * place of any provisional text there.
  *
- * @param {HTMLElement} el   - The panel-text element.
- * @param {string}      text - Text to append.
+ * @param {HTMLElement} el    - The panel-text element.
+ * @param {string}      text  - Text to add; empty only removes provisional text.
+ * @param {boolean}     final - false if a later message will replace this text.
  */
-function appendText(el, text) {
+function showText(el, text, final) {
+  removeProvisional(el);
   if (!text) return;
-  const sep = el.textContent ? ' ' : '';
-  el.textContent += sep + text;
+  const span = document.createElement('span');
+  if (!final) span.className = 'provisional';
+  span.textContent = (el.textContent ? ' ' : '') + text;
+  el.append(span);
   el.scrollTop = el.scrollHeight;
 }
 

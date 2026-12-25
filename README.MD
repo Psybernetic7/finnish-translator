@@ -23,9 +23,10 @@ Browser UI <──────────JSON───────────�
 1. The browser captures microphone audio at 16 kHz via the Web Audio API (AudioWorklet).
 2. Raw PCM float32 chunks are streamed to the backend over a WebSocket every 100 ms.
 3. The server buffers audio and processes it when it detects a pause after speech (Silero voice detection) or the buffer reaches 15 seconds. Speech that long is cut in the latest short pause (200 ms or more) and the rest starts the next utterance; without such a pause it is cut at 15 seconds. Audio does not overlap between utterances.
+   While someone is still speaking, the audio of the utterance so far is also processed about once a second and shown as provisional text.
 4. Speech recognition (faster-whisper) transcribes the Finnish audio to text.
 5. Machine translation (Gemma 4 E4B on llama.cpp) converts the Finnish text to English.
-6. Results are pushed back as JSON: `{"finnish": "...", "english": "..."}`.
+6. Results are pushed back as JSON (see [API](#api)). The page shows provisional text in grey italics until the final text replaces it.
 
 ## Models
 
@@ -134,6 +135,7 @@ Audio processing parameters can be adjusted in `backend/server.py`:
 | `SHORT_PAUSE_MS` | 200 | Shortest silence that long speech may be cut in (ms) |
 | `IDLE_KEEP_SECONDS` | 0.5 | Audio kept while nobody speaks |
 | `VAD_INTERVAL_SECONDS` | 0.3 | How often to check for speech |
+| `PROVISIONAL_INTERVAL_SECONDS` | 1.0 | New audio needed before the next provisional text |
 
 ## API
 
@@ -147,8 +149,12 @@ Streaming speech translation endpoint.
 
 - **Client sends:** Raw PCM float32 binary frames (16 kHz, mono)
 - **Client sends:** `"flush"` text message to process remaining audio on stop
-- **Server sends:** `{"finnish": "...", "english": "..."}` JSON messages
+- **Server sends:** `{"finnish": "...", "english": "...", "final": true|false}` JSON messages
 - **Server sends:** `{"done": true}` after flush completes
+
+An utterance is a stretch of speech ended by a pause or a cut. While it is open, the server may send messages with `"final": false` holding the text of the utterance so far. Each replaces the previous provisional one. The utterance ends with one `"final": true` message, which replaces them and never changes; its text is empty if the utterance turned out to hold nothing, and then only the provisional text should be removed. No provisional message for an utterance follows its final one, and after `flush` only final messages are sent.
+
+A connection runs one inference job at a time, and provisional work is skipped while the server is busy. A final message can still wait for a provisional job that is already transcribing; that job skips translation once the utterance has ended.
 
 ## License
 

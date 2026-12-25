@@ -245,6 +245,12 @@ h1 {
   color: var(--text);
 }
 
+/* Text that may still change */
+.provisional {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
 /* Placeholder text shown when the panel is empty */
 .panel-text:empty::before {
   content: attr(data-placeholder);
