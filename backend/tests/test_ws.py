@@ -6,6 +6,7 @@ or model download is needed. The speech sample is the public JFK clip from the
 faster-whisper test data.
 """
 
+import time
 import wave
 from pathlib import Path
 
@@ -78,6 +79,53 @@ def test_flush_returns_the_remaining_speech_then_done(client, heard):
         assert ws.receive_json() == RESULT
         assert ws.receive_json() == {"done": True}
     np.testing.assert_array_equal(np.concatenate(heard), speech)
+
+
+def test_long_speech_is_cut_at_the_latest_short_pause(client, heard, monkeypatch):
+    monkeypatch.setattr(server, "PAUSE_MS", 2000)  # No pause in the clip ends an utterance
+    monkeypatch.setattr(server, "MAX_BUFFER_SECONDS", 9)  # Short pauses at 2.8, 4.9 and 7.9 s
+    with client.websocket_connect("/ws") as ws:
+        send_audio(ws, SPEECH)
+        ws.send_text("flush")
+
+        assert ws.receive_json() == RESULT
+        assert ws.receive_json() == RESULT
+        assert ws.receive_json() == {"done": True}
+    assert 7.62 < len(heard[0]) / SAMPLE_RATE < 8.22
+    np.testing.assert_array_equal(np.concatenate(heard), SPEECH)
+
+
+def test_long_speech_without_a_pause_is_cut_at_the_limit(client, heard, monkeypatch):
+    monkeypatch.setattr(server, "MAX_BUFFER_SECONDS", 1.5)
+    speech = SPEECH[int(5.5 * SAMPLE_RATE):int(7.1 * SAMPLE_RATE)]  # One unbroken phrase, 0.1 s over
+    with client.websocket_connect("/ws") as ws:
+        send_audio(ws, speech)
+        ws.send_text("flush")
+
+        assert ws.receive_json() == RESULT
+        assert ws.receive_json() == RESULT
+        assert ws.receive_json() == {"done": True}
+    assert len(heard[0]) == 1.5 * SAMPLE_RATE
+    np.testing.assert_array_equal(np.concatenate(heard), speech)
+
+
+def test_speech_that_piles_up_while_busy_is_still_cut(client, heard, monkeypatch):
+    monkeypatch.setattr(server, "MAX_BUFFER_SECONDS", 4)
+
+    def slow_transcribe(audio):
+        heard.append(audio.copy())
+        time.sleep(0.5)  # The rest of the clip arrives meanwhile
+        return "hei"
+
+    monkeypatch.setattr(server, "transcribe", slow_transcribe)
+    with client.websocket_connect("/ws") as ws:
+        send_audio(ws, SPEECH)
+        ws.send_text("flush")
+        while ws.receive_json() != {"done": True}:
+            pass
+
+    assert max(map(len, heard)) <= 4 * SAMPLE_RATE
+    np.testing.assert_array_equal(np.concatenate(heard), SPEECH)
 
 
 @pytest.mark.parametrize("query", ["", "?token=wrong"])

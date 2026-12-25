@@ -22,7 +22,7 @@ Browser UI <──────────JSON───────────�
 
 1. The browser captures microphone audio at 16 kHz via the Web Audio API (AudioWorklet).
 2. Raw PCM float32 chunks are streamed to the backend over a WebSocket every 100 ms.
-3. The server buffers audio and processes it when it detects a pause after speech (Silero voice detection) or the buffer reaches 15 seconds.
+3. The server buffers audio and processes it when it detects a pause after speech (Silero voice detection) or the buffer reaches 15 seconds. Speech that long is cut in the latest short pause (200 ms or more) and the rest starts the next utterance; without such a pause it is cut at 15 seconds. Audio does not overlap between utterances.
 4. Speech recognition (faster-whisper) transcribes the Finnish audio to text.
 5. Machine translation (Gemma 4 E4B on llama.cpp) converts the Finnish text to English.
 6. Results are pushed back as JSON: `{"finnish": "...", "english": "..."}`.
@@ -130,7 +130,8 @@ Audio processing parameters can be adjusted in `backend/server.py`:
 |-----------|---------|-------------|
 | `SAMPLE_RATE` | 16000 | Expected audio sample rate (Hz) |
 | `PAUSE_MS` | 600 | Silence after speech that ends an utterance (ms) |
-| `MAX_BUFFER_SECONDS` | 15 | Force processing if the speaker never pauses |
+| `MAX_BUFFER_SECONDS` | 15 | Longest utterance; longer speech is cut |
+| `SHORT_PAUSE_MS` | 200 | Shortest silence that long speech may be cut in (ms) |
 | `IDLE_KEEP_SECONDS` | 0.5 | Audio kept while nobody speaks |
 | `VAD_INTERVAL_SECONDS` | 0.3 | How often to check for speech |
 

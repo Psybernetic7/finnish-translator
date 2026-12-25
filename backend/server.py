@@ -8,7 +8,7 @@ Gemma 4 E4B running on llama.cpp. Results are pushed back over the same WebSocke
 Architecture:
     Browser (PCM float32 @ 16 kHz)  --WebSocket-->  server
     server: accumulate audio buffer
-            -> on a speech pause or max duration, run ASR + translation in thread pool
+            -> on a speech pause or max duration (cut at a short pause), run ASR + translation in thread pool
             -> send {finnish, english} JSON back to client
 
 Usage:
@@ -34,7 +34,8 @@ from fastapi.staticfiles import StaticFiles
 # ---------------------------------------------------------------------------
 SAMPLE_RATE = 16000             # Expected sample rate from the client (Hz)
 PAUSE_MS = 600                  # Silence after speech that ends an utterance
-MAX_BUFFER_SECONDS = 15         # Force processing if the speaker never pauses
+MAX_BUFFER_SECONDS = 15         # Longest utterance; longer speech is cut
+SHORT_PAUSE_MS = 200            # Shortest silence that long speech may be cut in
 IDLE_KEEP_SECONDS = 0.5         # Audio kept while nobody speaks, so word onsets survive
 VAD_INTERVAL_SECONDS = 0.3      # How often to look for speech in the buffer
 
@@ -148,7 +149,8 @@ app = FastAPI(
         "1. Connect to the `/ws` WebSocket endpoint.\n"
         "2. Stream raw **PCM float32** audio frames (16 kHz, mono) as binary messages.\n"
         "3. The server buffers audio and automatically triggers processing when it "
-        "detects a speech pause or the buffer reaches 15 seconds.\n"
+        "detects a speech pause or the buffer reaches 15 seconds (long speech is "
+        "cut at a short pause).\n"
         "4. Results are pushed back as JSON: `{\"finnish\": \"...\", \"english\": \"...\"}`.\n\n"
         "## Models\n\n"
         "| Task | Model | Source |\n"
@@ -175,6 +177,20 @@ async def index():
     return FileResponse(os.path.join(_FRONTEND_DIR, "index.html"))
 
 
+def _find_cut(audio: np.ndarray) -> int:
+    """Return the middle of the latest short pause in the audio, or its length if there is none."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    spans = get_speech_timestamps(
+        audio, VadOptions(min_silence_duration_ms=SHORT_PAUSE_MS, speech_pad_ms=0)
+    )
+    next_starts = [span["start"] for span in spans[1:]] + [len(audio)]
+    for span, next_start in reversed(list(zip(spans, next_starts))):
+        if next_start > span["end"]:
+            return (span["end"] + next_start) // 2
+    return len(audio)
+
+
 def _sync_process(audio: np.ndarray) -> tuple[str | None, str | None]:
     """
     Run the full ASR + translation pipeline synchronously.
@@ -187,6 +203,8 @@ def _sync_process(audio: np.ndarray) -> tuple[str | None, str | None]:
     Returns:
         (finnish_text, english_translation) or (None, None) if no speech found.
     """
+    if not _find_speech(audio):  # Silence and noise never reach the transcription model
+        return None, None
     text = transcribe(audio)
     if not text:
         return None, None
@@ -224,7 +242,8 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
 
     Audio is buffered and processed when either:
         - The voice detector hears a pause after speech, or
-        - The buffer exceeds MAX_BUFFER_SECONDS.
+        - The buffer reaches MAX_BUFFER_SECONDS. It is then cut in the latest
+          short pause, and the rest starts the next utterance.
     Processing is offloaded to a thread pool so the WebSocket can keep
     receiving audio during inference.
     """
@@ -247,19 +266,23 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
     active_tasks: set[asyncio.Task] = set()
     ws_open = True
 
-    async def process_and_send(audio: np.ndarray):
+    async def send_result(audio: np.ndarray):
         """Run ASR + translation in a background thread, then send the result."""
-        try:
-            print(f"Processing {len(audio)/SAMPLE_RATE:.1f}s of audio...")
-            finnish, english = await loop.run_in_executor(executor, _sync_process, audio)
-            if finnish and english:
-                print(f"Result: {finnish!r} -> {english!r}")
-                if ws_open:
-                    await ws.send_json({"finnish": finnish, "english": english})
-                else:
-                    print("WebSocket already closed — result dropped")
+        print(f"Processing {len(audio)/SAMPLE_RATE:.1f}s of audio...")
+        finnish, english = await loop.run_in_executor(executor, _sync_process, audio)
+        if finnish and english:
+            print(f"Result: {finnish!r} -> {english!r}")
+            if ws_open:
+                await ws.send_json({"finnish": finnish, "english": english})
             else:
-                print("No speech detected in segment")
+                print("WebSocket already closed — result dropped")
+        else:
+            print("No speech detected in segment")
+
+    async def process_and_send(audio: np.ndarray):
+        """send_result for a background task: log an error and keep listening."""
+        try:
+            await send_result(audio)
         except Exception as e:
             print(f"Processing error: {e}")
 
@@ -272,15 +295,13 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
     async def flush_remaining():
         """Wait for in-flight tasks, then process whatever audio is left in the buffer."""
         await wait_for_tasks()
-        # At least 0.3s, and never silence or noise
-        if len(audio_buffer) >= SAMPLE_RATE * 0.3 and _find_speech(audio_buffer):
-            finnish, english = await loop.run_in_executor(
-                executor, _sync_process, audio_buffer
-            )
-            if finnish and english:
-                print(f"Final result: {finnish!r} -> {english!r}")
-                if ws_open:
-                    await ws.send_json({"finnish": finnish, "english": english})
+        pending = audio_buffer
+        while len(pending) > max_samples:  # Speech that piled up while the models were busy
+            cut = _find_cut(pending[:max_samples])
+            await send_result(pending[:cut])  # An error here must not be followed by "done"
+            pending = pending[cut:]
+        if len(pending):
+            await send_result(pending)
 
     try:
         while True:
@@ -321,9 +342,13 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
                 # The detector ends a span early only after a real pause
                 paused = speech[-1]["end"] < len(audio_buffer)
                 if not active_tasks and (paused or len(audio_buffer) >= max_samples):
-                    task = asyncio.create_task(process_and_send(audio_buffer))
+                    if paused and len(audio_buffer) <= max_samples:
+                        cut = len(audio_buffer)
+                    else:
+                        cut = _find_cut(audio_buffer[:max_samples])
+                    task = asyncio.create_task(process_and_send(audio_buffer[:cut]))
                     active_tasks.add(task)
-                    audio_buffer = np.array([], dtype=np.float32)
+                    audio_buffer = audio_buffer[cut:]  # Starts the next utterance
 
     except WebSocketDisconnect:
         print("WebSocket disconnected by client")
