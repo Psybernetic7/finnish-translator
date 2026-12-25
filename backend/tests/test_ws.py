@@ -25,11 +25,20 @@ RESULT = {"finnish": "hei", "english": "hello"}
 
 
 @pytest.fixture
-def client(monkeypatch):
+def heard():
+    """Every piece of audio the transcription stand-in was given."""
+    return []
+
+
+@pytest.fixture
+def client(monkeypatch, heard):
     monkeypatch.delenv("APP_TOKEN", raising=False)
-    monkeypatch.setattr(
-        server, "load_models", lambda: (lambda audio: "hei", lambda text: "hello")
-    )
+
+    def transcribe(audio):
+        heard.append(audio.copy())
+        return "hei"
+
+    monkeypatch.setattr(server, "load_models", lambda: (transcribe, lambda text: "hello"))
     with TestClient(server.app) as test_client:
         yield test_client
 
@@ -50,22 +59,25 @@ def test_speech_followed_by_a_pause_returns_text(client):
         assert ws.receive_json() == RESULT
 
 
-def test_silence_and_noise_return_no_text(client):
+def test_silence_and_noise_return_no_text(client, heard):
     noise = np.random.default_rng(0).normal(0, 0.05, 3 * SAMPLE_RATE).astype(np.float32)
     with client.websocket_connect("/ws") as ws:
-        send_audio(ws, np.concatenate([silence(3), noise, silence(1)]))
+        send_audio(ws, np.concatenate([silence(3), noise]))  # Stopped mid-noise
         ws.send_text("flush")
 
         assert ws.receive_json() == {"done": True}
+    assert heard == []
 
 
-def test_flush_returns_the_remaining_speech_then_done(client):
+def test_flush_returns_the_remaining_speech_then_done(client, heard):
+    speech = SPEECH[:2 * SAMPLE_RATE]  # No pause: nothing is final yet
     with client.websocket_connect("/ws") as ws:
-        send_audio(ws, SPEECH[:2 * SAMPLE_RATE])  # No pause: nothing is final yet
+        send_audio(ws, speech)
         ws.send_text("flush")
 
         assert ws.receive_json() == RESULT
         assert ws.receive_json() == {"done": True}
+    np.testing.assert_array_equal(np.concatenate(heard), speech)
 
 
 @pytest.mark.parametrize("query", ["", "?token=wrong"])
