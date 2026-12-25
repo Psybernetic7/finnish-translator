@@ -50,6 +50,7 @@ finnish-translator/
 │   ├── app.js               # Audio capture, WebSocket client, UI logic
 │   └── style.css            # Dark theme styling
 ├── pytest.ini               # Test settings
+├── start.sh                 # Startup script for a Vast.ai instance
 └── README.MD
 ```
 
