@@ -22,7 +22,7 @@ Browser UI <──────────JSON───────────�
 
 1. The browser captures microphone audio at 16 kHz via the Web Audio API (AudioWorklet).
 2. Raw PCM float32 chunks are streamed to the backend over a WebSocket every 100 ms.
-3. The server buffers audio and processes it when it detects a speech pause or the buffer reaches 5 seconds.
+3. The server buffers audio and processes it when it detects a pause after speech (Silero voice detection) or the buffer reaches 15 seconds.
 4. Speech recognition (faster-whisper) transcribes the Finnish audio to text.
 5. Machine translation (MarianMT) converts the Finnish text to English.
 6. Results are pushed back as JSON: `{"finnish": "...", "english": "..."}`.
@@ -119,10 +119,10 @@ Audio processing parameters can be adjusted in `backend/server.py`:
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `SAMPLE_RATE` | 16000 | Expected audio sample rate (Hz) |
-| `SILENCE_THRESHOLD` | 0.02 | RMS level below which audio is considered silent |
-| `SILENCE_DURATION` | 0.5 | Seconds of silence before triggering processing |
-| `MAX_BUFFER_SECONDS` | 5 | Force processing after this many seconds |
-| `OVERLAP_SECONDS` | 0.3 | Audio overlap between segments for context |
+| `PAUSE_MS` | 600 | Silence after speech that ends an utterance (ms) |
+| `MAX_BUFFER_SECONDS` | 15 | Force processing if the speaker never pauses |
+| `IDLE_KEEP_SECONDS` | 0.5 | Audio kept while nobody speaks |
+| `VAD_INTERVAL_SECONDS` | 0.3 | How often to check for speech |
 
 ## API
 

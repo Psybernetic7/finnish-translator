@@ -8,7 +8,7 @@ Helsinki-NLP's MarianMT model. Results are pushed back over the same WebSocket.
 Architecture:
     Browser (PCM float32 @ 16 kHz)  --WebSocket-->  server
     server: accumulate audio buffer
-            -> on silence or max duration, run ASR + translation in thread pool
+            -> on a speech pause or max duration, run ASR + translation in thread pool
             -> send {finnish, english} JSON back to client
 
 Usage:
@@ -32,10 +32,10 @@ from fastapi.staticfiles import StaticFiles
 # Audio processing configuration
 # ---------------------------------------------------------------------------
 SAMPLE_RATE = 16000             # Expected sample rate from the client (Hz)
-SILENCE_THRESHOLD = 0.02        # RMS amplitude below which audio is "silent"
-SILENCE_DURATION = 0.5          # Seconds of consecutive silence to trigger processing
-MAX_BUFFER_SECONDS = 5          # Force processing after this many seconds even without silence
-OVERLAP_SECONDS = 0.3           # Seconds of audio kept after processing for cross-segment context
+PAUSE_MS = 600                  # Silence after speech that ends an utterance
+MAX_BUFFER_SECONDS = 15         # Force processing if the speaker never pauses
+IDLE_KEEP_SECONDS = 0.5         # Audio kept while nobody speaks, so word onsets survive
+VAD_INTERVAL_SECONDS = 0.3      # How often to look for speech in the buffer
 
 # ---------------------------------------------------------------------------
 # Model globals (loaded during startup via lifespan)
@@ -97,7 +97,7 @@ app = FastAPI(
         "1. Connect to the `/ws` WebSocket endpoint.\n"
         "2. Stream raw **PCM float32** audio frames (16 kHz, mono) as binary messages.\n"
         "3. The server buffers audio and automatically triggers processing when it "
-        "detects a speech pause or the buffer reaches 5 seconds.\n"
+        "detects a speech pause or the buffer reaches 15 seconds.\n"
         "4. Results are pushed back as JSON: `{\"finnish\": \"...\", \"english\": \"...\"}`.\n\n"
         "## Models\n\n"
         "| Task | Model | Source |\n"
@@ -140,16 +140,14 @@ def _sync_process(audio: np.ndarray) -> tuple[str | None, str | None]:
     segments, _ = whisper_model.transcribe(
         audio,
         language="fi",
-        beam_size=1,                                # Greedy decoding for speed
+        beam_size=5 if mt_device == "cuda" else 1,  # Greedy on CPU for speed
         vad_filter=True,                            # Filter out non-speech segments
-        vad_parameters={"min_silence_duration_ms": 300},
-        hallucination_silence_threshold=1.0,        # Skip segments likely hallucinated over silence
-        no_speech_threshold=0.5,                    # Raise confidence bar for speech detection
+        condition_on_previous_text=False,           # Stops repetition loops
     )
-    # Filter out low-confidence segments (common Whisper hallucinations like "Kiitos")
+    # Drop a segment only when it looks like both non-speech and a poor guess
     text = " ".join(
-        s.text.strip() for s in segments
-        if s.no_speech_prob < 0.5 and s.avg_logprob > -1.0
+        seg.text.strip() for seg in segments
+        if not (seg.no_speech_prob > 0.6 and seg.avg_logprob < -1.0)
     ).strip()
     if not text:
         return None, None
@@ -162,18 +160,13 @@ def _sync_process(audio: np.ndarray) -> tuple[str | None, str | None]:
     return text, translation
 
 
-def _is_silent(audio: np.ndarray) -> bool:
-    """
-    Check whether the tail of the audio buffer is silent.
+def _find_speech(audio: np.ndarray) -> list[dict]:
+    """Return speech spans (sample offsets) found by the Silero voice detector."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
 
-    Computes the RMS (root mean square) of the last SILENCE_DURATION seconds
-    and compares it against SILENCE_THRESHOLD.
-    """
-    silence_samples = int(SILENCE_DURATION * SAMPLE_RATE)
-    if len(audio) < silence_samples:
-        return False
-    rms = float(np.sqrt(np.mean(audio[-silence_samples:] ** 2)))
-    return rms < SILENCE_THRESHOLD
+    return get_speech_timestamps(
+        audio, VadOptions(min_silence_duration_ms=PAUSE_MS, speech_pad_ms=200)
+    )
 
 
 @app.get(
@@ -197,7 +190,7 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
         Server sends: JSON messages {"finnish": "...", "english": "..."}.
 
     Audio is buffered and processed when either:
-        - The trailing audio drops below the silence threshold, or
+        - The voice detector hears a pause after speech, or
         - The buffer exceeds MAX_BUFFER_SECONDS.
     Processing is offloaded to a thread pool so the WebSocket can keep
     receiving audio during inference.
@@ -214,7 +207,9 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
     loop = asyncio.get_running_loop()
 
     audio_buffer = np.array([], dtype=np.float32)
-    overlap_samples = int(OVERLAP_SECONDS * SAMPLE_RATE)
+    idle_samples = int(IDLE_KEEP_SECONDS * SAMPLE_RATE)
+    vad_interval = int(VAD_INTERVAL_SECONDS * SAMPLE_RATE)
+    unchecked = 0  # Samples received since the last voice check
     max_samples = int(MAX_BUFFER_SECONDS * SAMPLE_RATE)
     active_tasks: set[asyncio.Task] = set()
     ws_open = True
@@ -278,18 +273,23 @@ async def websocket_endpoint(ws: WebSocket):  # noqa: D401
                 # Clean up completed tasks
                 active_tasks.difference_update({t for t in active_tasks if t.done()})
 
-                # Decide whether to trigger processing
-                should_process = (
-                    not active_tasks
-                    and len(audio_buffer) >= SAMPLE_RATE
-                    and (_is_silent(audio_buffer) or len(audio_buffer) >= max_samples)
-                )
+                unchecked += len(chunk)
+                if unchecked < vad_interval:
+                    continue
+                unchecked = 0
 
-                if should_process:
-                    audio_to_process = audio_buffer.copy()
-                    audio_buffer = audio_buffer[-overlap_samples:] if len(audio_buffer) > overlap_samples else np.array([], dtype=np.float32)
-                    task = asyncio.create_task(process_and_send(audio_to_process))
+                speech = _find_speech(audio_buffer)
+                if not speech:
+                    # Silence or noise: never send it to Whisper
+                    audio_buffer = audio_buffer[-idle_samples:]
+                    continue
+
+                # The detector ends a span early only after a real pause
+                paused = speech[-1]["end"] < len(audio_buffer)
+                if not active_tasks and (paused or len(audio_buffer) >= max_samples):
+                    task = asyncio.create_task(process_and_send(audio_buffer))
                     active_tasks.add(task)
+                    audio_buffer = np.array([], dtype=np.float32)
 
     except WebSocketDisconnect:
         print("WebSocket disconnected by client")

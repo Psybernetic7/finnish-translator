@@ -6,3 +6,8 @@ __pycache__/
 # Secrets and local config
 .env
 .env.*
+
+# Personal test recordings
+*.m4a
+*.mp3
+*.wav
